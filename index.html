@@ -1,0 +1,558 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Head Steer Ball Run</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --road: #2d3748;
+      --road-edge: #1a202c;
+      --water: #0a2540;
+      --ui: #e2e8f0;
+      --accent: #8b5cf6;
+      --danger: #ef4444;
+      --gold: #facc15;
+      --meat: #f97316;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: radial-gradient(circle at 20% 20%, #132448, #090f1f 50%),
+                  radial-gradient(circle at 80% 0%, #0f203b, #0b1530 40%),
+                  var(--bg);
+      color: var(--ui);
+      font-family: "Press Start 2P", "VT323", Consolas, monospace;
+      display: flex;
+      justify-content: center;
+      padding: 12px;
+    }
+    #wrap {
+      width: min(960px, 100vw);
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }
+    h1 { margin: 0; font-size: 18px; letter-spacing: 1px; }
+    #hud { display: flex; gap: 16px; font-size: 12px; flex-wrap: wrap; }
+    #hud span { display: inline-flex; align-items: center; gap: 6px; }
+    #hud .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--ui); display: inline-block; }
+    #game {
+      width: 100%;
+      background: var(--water);
+      border: 3px solid #111827;
+      border-radius: 10px;
+      box-shadow: 0 15px 50px rgba(0,0,0,0.35);
+      image-rendering: pixelated;
+    }
+    #footer {
+      margin-top: 10px;
+      font-size: 11px;
+      line-height: 1.5;
+      color: #cbd5e1;
+    }
+    #log { margin-top: 6px; font-size: 11px; color: #f1f5f9; }
+    #camPanel {
+      margin-top: 6px;
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      flex-wrap: wrap;
+      font-size: 11px;
+    }
+    #video {
+      width: 180px;
+      height: 120px;
+      object-fit: cover;
+      border: 2px solid #111827;
+      border-radius: 8px;
+      background: #0b1530;
+    }
+    #startBtn {
+      padding: 8px 12px;
+      border: 2px solid var(--accent);
+      background: transparent;
+      color: var(--ui);
+      font-family: inherit;
+      font-size: 12px;
+      cursor: pointer;
+      border-radius: 6px;
+    }
+    #startBtn:disabled { opacity: 0.5; cursor: default; }
+    @media (max-width: 640px) {
+      h1 { font-size: 16px; }
+      #hud { font-size: 11px; }
+    }
+  </style>
+  <link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&family=VT323&display=swap" rel="stylesheet">
+</head>
+<body>
+  <div id="wrap">
+    <header>
+      <h1>Head Steer Ball Run</h1>
+      <button id="startBtn">Start Camera</button>
+    </header>
+    <div id="hud">
+      <span>Lives: <span id="lives">3</span></span>
+      <span>Score: <span id="score">0</span></span>
+      <span>Distance: <span id="dist">0</span> m</span>
+      <span>Yaw: <span id="yaw">0</span></span>
+      <span id="status">Waiting for camera...</span>
+    </div>
+    <canvas id="game" width="960" height="600"></canvas>
+    <div id="camPanel">
+      <div>Camera preview</div>
+      <video id="video" playsinline></video>
+    </div>
+    <div id="footer">
+      <div id="log"></div>
+    </div>
+  </div>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+  <script>
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+    const HUD = {
+      lives: document.getElementById('lives'),
+      score: document.getElementById('score'),
+      dist: document.getElementById('dist'),
+      yaw: document.getElementById('yaw'),
+      status: document.getElementById('status'),
+      log: document.getElementById('log'),
+      startBtn: document.getElementById('startBtn'),
+    };
+
+    const GAME = {
+      width: canvas.width,
+      height: canvas.height,
+      laneWidth: canvas.width * 0.5,
+      speed: 180, // pixels per second for scroll
+      steerSpeed: 400, // px per second at full yaw
+      ball: { x: canvas.width / 2, y: canvas.height * 0.7, r: 22, vx: 0, angle: 0 },
+      lives: 3,
+      score: 0,
+      distance: 0,
+      finished: false,
+      levelLength: 3200,
+      objects: [],
+      active: true,
+      paused: true,
+      lastTime: 0,
+      yaw: 0,
+      yawRaw: 0,
+      yawSource: 'camera',
+      finishTimer: null,
+      gameOverTimer: null,
+    };
+
+    const TYPES = { coin: 'coin', spike: 'spike', meat: 'meat' };
+
+    function resetLevel(message, autoResume = true) {
+      if (GAME.finishTimer) {
+        clearTimeout(GAME.finishTimer);
+        GAME.finishTimer = null;
+      }
+      if (GAME.gameOverTimer) {
+        clearTimeout(GAME.gameOverTimer);
+        GAME.gameOverTimer = null;
+      }
+      GAME.distance = 0;
+      GAME.ball.x = GAME.width / 2;
+      GAME.objects = generateObjects(GAME.levelLength);
+      GAME.finished = false;
+      GAME.paused = !autoResume;
+      GAME.active = true;
+      HUD.log.textContent = message || 'Run started.';
+    }
+
+    function loseLife(reason) {
+      GAME.lives = Math.max(0, GAME.lives - 1);
+      HUD.log.textContent = reason || 'Life lost.';
+      if (GAME.lives <= 0) {
+        GAME.active = false;
+        GAME.paused = true;
+        HUD.status.textContent = 'Game over. Auto-restarting...';
+        GAME.gameOverTimer = setTimeout(() => {
+          GAME.lives = 3;
+          GAME.score = 0;
+          resetLevel('New run after game over.', true);
+        }, 1500);
+      } else {
+        resetLevel('Respawned. ' + (reason || ''), true);
+      }
+    }
+
+    function generateObjects(length) {
+      const objs = [];
+      let y = 220;
+      const laneHalf = GAME.laneWidth / 2 - 26;
+      while (y < length) {
+        const rnd = Math.random();
+        const laneX = GAME.width / 2 + (Math.random() * 2 - 1) * laneHalf;
+        if (rnd < 0.55) {
+          objs.push({ type: TYPES.coin, x: laneX, y });
+        } else if (rnd < 0.8) {
+          objs.push({ type: TYPES.meat, x: laneX, y });
+        } else {
+          objs.push({ type: TYPES.spike, x: laneX, y });
+        }
+        y += 140 + Math.random() * 120;
+      }
+      return objs;
+    }
+
+    function drawBackground() {
+      const offset = GAME.distance % 48;
+      const roadLeft = (GAME.width - GAME.laneWidth) / 2;
+
+      ctx.save();
+      ctx.translate(0, offset);
+      ctx.fillStyle = getWaterPattern();
+      ctx.fillRect(0, -offset, GAME.width, GAME.height + 48);
+      ctx.fillStyle = getRoadPattern();
+      ctx.fillRect(roadLeft, -offset, GAME.laneWidth, GAME.height + 48);
+      ctx.fillStyle = getEdgePattern();
+      ctx.fillRect(roadLeft - 12, -offset, 12, GAME.height + 48);
+      ctx.fillRect(roadLeft + GAME.laneWidth, -offset, 12, GAME.height + 48);
+      ctx.restore();
+
+      drawCenterLine(roadLeft);
+    }
+
+    function drawCenterLine(roadLeft) {
+      const centerX = roadLeft + GAME.laneWidth / 2;
+      const dashH = 60;
+      const gap = 30;
+      const total = dashH + gap;
+      const startOffset = GAME.distance % total;
+      ctx.fillStyle = '#e5e7eb';
+      for (let y = -total; y < GAME.height + total; y += total) {
+        ctx.fillRect(centerX - 8, y + startOffset, 16, dashH);
+      }
+    }
+
+    function getWaterPattern() {
+      if (!getWaterPattern.cache) {
+        const p = document.createElement('canvas');
+        p.width = p.height = 24;
+        const c = p.getContext('2d');
+        c.fillStyle = '#0a2540';
+        c.fillRect(0, 0, 24, 24);
+        c.fillStyle = '#11335b';
+        c.fillRect(0, 12, 24, 2);
+        c.fillRect(4, 4, 2, 12);
+        getWaterPattern.cache = ctx.createPattern(p, 'repeat');
+      }
+      return getWaterPattern.cache;
+    }
+    function getRoadPattern() {
+      if (!getRoadPattern.cache) {
+        const p = document.createElement('canvas');
+        p.width = p.height = 12;
+        const c = p.getContext('2d');
+        c.fillStyle = '#2d3748';
+        c.fillRect(0, 0, 12, 12);
+        c.fillStyle = '#1f2937';
+        c.fillRect(0, 6, 12, 2);
+        getRoadPattern.cache = ctx.createPattern(p, 'repeat');
+      }
+      return getRoadPattern.cache;
+    }
+    function getEdgePattern() {
+      if (!getEdgePattern.cache) {
+        const p = document.createElement('canvas');
+        p.width = p.height = 6;
+        const c = p.getContext('2d');
+        c.fillStyle = '#1a202c';
+        c.fillRect(0, 0, 6, 6);
+        c.fillStyle = '#111827';
+        c.fillRect(0, 3, 6, 1);
+        getEdgePattern.cache = ctx.createPattern(p, 'repeat');
+      }
+      return getEdgePattern.cache;
+    }
+
+    function drawBall() {
+      const b = GAME.ball;
+      ctx.save();
+      ctx.translate(b.x, b.y);
+      ctx.rotate(b.angle);
+      ctx.fillStyle = '#f1f5f9';
+      ctx.beginPath();
+      ctx.arc(0, 0, b.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#94a3b8';
+      ctx.fillRect(-b.r * 0.75, -b.r * 0.28, b.r * 1.5, b.r * 0.56);
+      ctx.restore();
+    }
+
+    function drawObject(obj, screenY) {
+      ctx.save();
+      ctx.translate(obj.x, screenY);
+      if (obj.type === TYPES.coin) {
+        const r = 16;
+        ctx.fillStyle = '#facc15';
+        ctx.beginPath();
+        ctx.arc(0, 0, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#f59e0b';
+        ctx.lineWidth = 4;
+        ctx.stroke();
+        ctx.fillStyle = '#fde68a';
+        ctx.beginPath();
+        ctx.arc(0, 0, r * 0.45, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (obj.type === TYPES.meat) {
+        // heart body
+        ctx.fillStyle = '#f97316';
+        ctx.beginPath();
+        ctx.moveTo(0, 12);
+        ctx.bezierCurveTo(-18, -4, -14, -24, 0, -14);
+        ctx.bezierCurveTo(14, -24, 18, -4, 0, 12);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#fb923c';
+        ctx.beginPath();
+        ctx.moveTo(0, 8);
+        ctx.bezierCurveTo(-12, -2, -9, -16, 0, -9);
+        ctx.bezierCurveTo(9, -16, 12, -2, 0, 8);
+        ctx.fill();
+        // bone (vertical under the tip)
+        ctx.fillStyle = '#f1f5f9';
+        ctx.fillRect(-4, 12, 8, 18);
+        ctx.beginPath();
+        ctx.arc(-4, 30, 5, 0, Math.PI * 2);
+        ctx.arc(4, 30, 5, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (obj.type === TYPES.spike) {
+        ctx.fillStyle = '#ef4444';
+        ctx.beginPath();
+        ctx.moveTo(-18, 24);
+        ctx.lineTo(0, -22);
+        ctx.lineTo(18, 24);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#f87171';
+        ctx.fillRect(-18, 24, 36, 7);
+      }
+      ctx.restore();
+    }
+
+    function collide(obj, screenY) {
+      const b = GAME.ball;
+      const dx = b.x - obj.x;
+      const dy = b.y - screenY;
+      const dist2 = dx * dx + dy * dy;
+      const threshold = (obj.type === TYPES.spike ? 34 : 30 + b.r);
+      return dist2 < threshold * threshold;
+    }
+
+    function update(dt) {
+      if (!GAME.active || GAME.finished || GAME.paused) return;
+      GAME.distance += GAME.speed * dt;
+      const roadLeft = (GAME.width - GAME.laneWidth) / 2;
+      const steer = GAME.yaw * GAME.steerSpeed + keyboardDir * 220;
+      const nextX = GAME.ball.x + steer * dt;
+      if (nextX < roadLeft - 5 || nextX > roadLeft + GAME.laneWidth + 5) {
+        loseLife('Fell into the sea.');
+        return;
+      } else {
+        GAME.ball.x = nextX;
+      }
+      GAME.ball.angle += (GAME.speed * dt) / GAME.ball.r;
+
+      const camera = GAME.distance;
+      const toRemove = [];
+      for (let i = 0; i < GAME.objects.length; i++) {
+        const o = GAME.objects[i];
+        const screenY = GAME.height - (o.y - camera);
+        if (screenY > GAME.height + 60) {
+          toRemove.push(i);
+          continue;
+        }
+        if (collide(o, screenY)) {
+          if (o.type === TYPES.coin) {
+            GAME.score += 10;
+            HUD.log.textContent = 'Coin +10';
+          } else if (o.type === TYPES.meat) {
+            GAME.score += 15;
+            HUD.log.textContent = 'Drumstick +15';
+          } else if (o.type === TYPES.spike) {
+            GAME.score -= 8;
+            HUD.log.textContent = 'Spike -8';
+          }
+          toRemove.push(i);
+        }
+      }
+      for (let i = toRemove.length - 1; i >= 0; i--) {
+        GAME.objects.splice(toRemove[i], 1);
+      }
+
+      if (GAME.distance >= GAME.levelLength) {
+        if (!GAME.finished) {
+          GAME.finished = true;
+          GAME.paused = true;
+          HUD.status.textContent = 'Finished! Score: ' + GAME.score;
+          HUD.log.textContent = 'Run complete. Final score: ' + GAME.score;
+          GAME.finishTimer = setTimeout(() => {
+            resetLevel('New run! Keep collecting.', true);
+          }, 2000);
+        }
+      }
+    }
+
+    function render() {
+      drawBackground();
+      const camera = GAME.distance;
+      drawFinishLine(camera);
+      for (const obj of GAME.objects) {
+        const screenY = GAME.height - (obj.y - camera);
+        if (screenY < -40 || screenY > GAME.height + 80) continue;
+        drawObject(obj, screenY);
+      }
+      drawBall();
+      drawHUD();
+    }
+
+    function drawFinishLine(camera) {
+      const finishScreenY = GAME.height - (GAME.levelLength - camera);
+      if (finishScreenY < -60 || finishScreenY > GAME.height + 60) return;
+      const roadLeft = (GAME.width - GAME.laneWidth) / 2;
+      ctx.save();
+      ctx.fillStyle = '#22c55e';
+      ctx.fillRect(roadLeft, finishScreenY - 10, GAME.laneWidth, 20);
+      ctx.fillStyle = '#15803d';
+      for (let x = roadLeft; x < roadLeft + GAME.laneWidth; x += 32) {
+        ctx.fillRect(x, finishScreenY - 10, 16, 20);
+      }
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = 'bold 18px "Press Start 2P","VT323", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('FINISH', GAME.width / 2, finishScreenY - 14);
+      ctx.restore();
+    }
+
+    function drawHUD() {
+      HUD.lives.textContent = GAME.lives;
+      HUD.score.textContent = GAME.score;
+      HUD.dist.textContent = Math.floor(GAME.distance / 10);
+      HUD.yaw.textContent = GAME.yaw.toFixed(2);
+      if (GAME.finished) {
+        HUD.status.textContent = 'Finished! Score: ' + GAME.score;
+      } else if (GAME.paused && !cameraReady) {
+        HUD.status.textContent = 'Press Start Camera then Calibrate to play.';
+      } else if (!cameraReady) {
+        HUD.status.textContent = 'Use yaw + A/D to steer. Camera not ready.';
+      } else if (!faceLock) {
+        HUD.status.textContent = 'Looking for a face...';
+      } else {
+        HUD.status.textContent = 'Tilt head left/right to steer. Yaw smoothed.';
+      }
+    }
+
+    let last = performance.now();
+    function loop(now) {
+      const dt = Math.min(0.033, (now - last) / 1000);
+      last = now;
+      update(dt);
+      render();
+      requestAnimationFrame(loop);
+    }
+    resetLevel('Press Start Camera then Calibrate to play.', false);
+    requestAnimationFrame(loop);
+
+    // Controls fallback
+    let keyboardDir = 0;
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'a' || e.key === 'ArrowLeft') keyboardDir = -1;
+      if (e.key === 'd' || e.key === 'ArrowRight') keyboardDir = 1;
+    });
+    window.addEventListener('keyup', (e) => {
+      if (['a', 'ArrowLeft', 'd', 'ArrowRight'].includes(e.key)) keyboardDir = 0;
+    });
+
+    // Camera + head yaw
+    const video = document.getElementById('video');
+    let cameraReady = false;
+    let faceLock = false;
+    let faceMesh;
+    const deadZone = 0.05;
+
+    function smoothYaw(raw) {
+      const alpha = 0.15;
+      GAME.yawRaw = raw;
+      GAME.yaw = GAME.yaw * (1 - alpha) + raw * alpha;
+    }
+
+    function onResults(results) {
+      if (!results.multiFaceLandmarks || !results.multiFaceLandmarks.length) {
+        faceLock = false;
+        return;
+      }
+      const lm = results.multiFaceLandmarks[0];
+      faceLock = true;
+      // Use nose against cheek midpoint to approximate yaw
+      const left = lm[234];
+      const right = lm[454];
+      const nose = lm[1];
+      const mid = { x: (left.x + right.x) / 2 };
+      const delta = nose.x - mid.x;
+      const rawYaw = Math.max(-1, Math.min(1, delta / 0.08));
+      const finalYaw = Math.abs(rawYaw) < deadZone ? 0 : -rawYaw; // head-left == move left
+      smoothYaw(finalYaw);
+    }
+
+    async function initCamera() {
+      try {
+        HUD.status.textContent = 'Requesting camera...';
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 640, height: 480 } });
+        video.srcObject = stream;
+        await video.play();
+        cameraReady = true;
+        HUD.status.textContent = 'Camera started. Initializing face mesh...';
+        faceMesh = new FaceMesh({
+          locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`,
+        });
+        faceMesh.setOptions({
+          maxNumFaces: 1,
+          refineLandmarks: true,
+          minDetectionConfidence: 0.5,
+          minTrackingConfidence: 0.5,
+        });
+        faceMesh.onResults(onResults);
+        const cam = new Camera(video, {
+          onFrame: async () => {
+            await faceMesh.send({ image: video });
+          },
+          width: 640,
+          height: 480,
+        });
+        cam.start();
+        HUD.status.textContent = 'Camera running. Center your head to go straight.';
+        GAME.paused = false;
+        HUD.status.textContent = 'Camera running. Tilt head to steer.';
+      } catch (err) {
+        HUD.status.textContent = 'Camera blocked. Use A/D keys.';
+        HUD.log.textContent = err?.message || 'Camera error';
+        cameraReady = false;
+        GAME.yawSource = 'keyboard';
+        GAME.paused = false; // allow keyboard play
+      }
+    }
+
+    HUD.startBtn.addEventListener('click', () => {
+      HUD.startBtn.disabled = true;
+      initCamera();
+    });
+
+  </script>
+</body>
+</html>
